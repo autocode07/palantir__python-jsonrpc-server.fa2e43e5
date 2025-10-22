@@ -13,7 +13,8 @@ CANCEL_METHOD = '$/cancelRequest'
 
 class Endpoint(object):
 
-    def __init__(self, dispatcher, consumer, id_generator=lambda: str(uuid.uuid4()), max_workers=5):
+    def __init__(self, dispatcher, consumer, id_generator=lambda : str(uuid
+        .uuid4()), max_workers=5):
         """A JSON RPC endpoint for managing messages sent to/from the client.
 
         Args:
@@ -28,13 +29,12 @@ class Endpoint(object):
         self._dispatcher = dispatcher
         self._consumer = consumer
         self._id_generator = id_generator
-
-        self._client_request_futures = {}
-        self._server_request_futures = {}
-        self._executor_service = futures.ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = futures.ThreadPoolExecutor(max_workers=max_workers)
+        self._pending_requests = {}
 
     def shutdown(self):
-        self._executor_service.shutdown()
+        """Shutdown the endpoint and cleanup resources."""
+        self._executor.shutdown(wait=True)
 
     def notify(self, method, params=None):
         """Send a JSON RPC notification to the client.
@@ -43,15 +43,12 @@ class Endpoint(object):
              method (str): The method name of the notification to send
              params (any): The payload of the notification
          """
-        log.debug('Sending notification: %s %s', method, params)
-
         message = {
             'jsonrpc': JSONRPC_VERSION,
-            'method': method,
+            'method': method
         }
         if params is not None:
             message['params'] = params
-
         self._consumer(message)
 
     def request(self, method, params=None):
@@ -64,31 +61,30 @@ class Endpoint(object):
         Returns:
             Future that will resolve once a response has been received
         """
-        msg_id = self._id_generator()
-        log.debug('Sending request with id %s: %s %s', msg_id, method, params)
-
+        request_id = self._id_generator()
+        future = futures.Future()
+        
         message = {
             'jsonrpc': JSONRPC_VERSION,
-            'id': msg_id,
-            'method': method,
+            'id': request_id,
+            'method': method
         }
         if params is not None:
             message['params'] = params
-
-        request_future = futures.Future()
-        request_future.add_done_callback(self._cancel_callback(msg_id))
-
-        self._server_request_futures[msg_id] = request_future
+            
+        self._pending_requests[request_id] = future
+        future.add_done_callback(self._cancel_callback(request_id))
+        
         self._consumer(message)
-
-        return request_future
+        return future
 
     def _cancel_callback(self, request_id):
         """Construct a cancellation callback for the given request ID."""
         def callback(future):
             if future.cancelled():
+                self._pending_requests.pop(request_id, None)
+                # Send cancel notification
                 self.notify(CANCEL_METHOD, {'id': request_id})
-                future.set_exception(JsonRpcRequestCancelled())
         return callback
 
     def consume(self, message):
@@ -97,141 +93,130 @@ class Endpoint(object):
         Args:
             message (dict): The JSON RPC message sent by the client
         """
-        if 'jsonrpc' not in message or message['jsonrpc'] != JSONRPC_VERSION:
-            log.warn("Unknown message type %s", message)
+        if not isinstance(message, dict):
             return
-
-        if 'id' not in message:
-            log.debug("Handling notification from client %s", message)
-            self._handle_notification(message['method'], message.get('params'))
-        elif 'method' not in message:
-            log.debug("Handling response from client %s", message)
-            self._handle_response(message['id'], message.get('result'), message.get('error'))
-        else:
-            try:
-                log.debug("Handling request from client %s", message)
-                self._handle_request(message['id'], message['method'], message.get('params'))
-            except JsonRpcException as e:
-                log.exception("Failed to handle request %s", message['id'])
-                self._consumer({
-                    'jsonrpc': JSONRPC_VERSION,
-                    'id': message['id'],
-                    'error': e.to_dict()
-                })
-            except Exception:  # pylint: disable=broad-except
-                log.exception("Failed to handle request %s", message['id'])
-                self._consumer({
-                    'jsonrpc': JSONRPC_VERSION,
-                    'id': message['id'],
-                    'error': JsonRpcInternalError.of(sys.exc_info()).to_dict()
-                })
+            
+        # Check if it's a response (has 'result' or 'error' and 'id')
+        if 'id' in message and ('result' in message or 'error' in message):
+            result = message.get('result')
+            error = message.get('error')
+            self._handle_response(message['id'], result=result, error=error)
+        # Check if it's a request (has 'method' and 'id')
+        elif 'method' in message and 'id' in message:
+            method = message['method']
+            params = message.get('params')
+            self._handle_request(message['id'], method, params)
+        # Check if it's a notification (has 'method' but no 'id')
+        elif 'method' in message:
+            method = message['method']
+            params = message.get('params')
+            self._handle_notification(method, params)
 
     def _handle_notification(self, method, params):
         """Handle a notification from the client."""
         if method == CANCEL_METHOD:
-            self._handle_cancel_notification(params['id'])
-            return
-
-        try:
-            handler = self._dispatcher[method]
-        except KeyError:
-            log.warn("Ignoring notification for unknown method %s", method)
-            return
-
-        try:
-            handler_result = handler(params)
-        except Exception:  # pylint: disable=broad-except
-            log.exception("Failed to handle notification %s: %s", method, params)
-            return
-
-        if callable(handler_result):
-            log.debug("Executing async notification handler %s", handler_result)
-            notification_future = self._executor_service.submit(handler_result)
-            notification_future.add_done_callback(self._notification_callback(method, params))
+            if params and 'id' in params:
+                self._handle_cancel_notification(params['id'])
+        else:
+            if method in self._dispatcher:
+                handler = self._dispatcher[method]
+                try:
+                    self._executor.submit(self._notification_callback(method, params), handler, params)
+                except Exception as e:
+                    log.exception("Error handling notification %s", method)
 
     @staticmethod
     def _notification_callback(method, params):
         """Construct a notification callback for the given request ID."""
-        def callback(future):
+        def callback(handler, params):
             try:
-                future.result()
-                log.debug("Successfully handled async notification %s %s", method, params)
-            except Exception:  # pylint: disable=broad-except
-                log.exception("Failed to handle async notification %s %s", method, params)
+                if callable(handler):
+                    if params is not None:
+                        handler(params)
+                    else:
+                        handler()
+            except Exception as e:
+                log.exception("Error in notification handler for %s", method)
         return callback
 
     def _handle_cancel_notification(self, msg_id):
         """Handle a cancel notification from the client."""
-        request_future = self._client_request_futures.pop(msg_id, None)
-
-        if not request_future:
-            log.warn("Received cancel notification for unknown message id %s", msg_id)
-            return
-
-        # Will only work if the request hasn't started executing
-        if request_future.cancel():
-            log.debug("Cancelled request with id %s", msg_id)
+        future = self._pending_requests.get(msg_id)
+        if future and not future.done():
+            future.cancel()
 
     def _handle_request(self, msg_id, method, params):
         """Handle a request from the client."""
-        try:
-            handler = self._dispatcher[method]
-        except KeyError:
-            raise JsonRpcMethodNotFound.of(method)
-
-        handler_result = handler(params)
-
-        if callable(handler_result):
-            log.debug("Executing async request handler %s", handler_result)
-            request_future = self._executor_service.submit(handler_result)
-            self._client_request_futures[msg_id] = request_future
-            request_future.add_done_callback(self._request_callback(msg_id))
-        else:
-            log.debug("Got result from synchronous request handler: %s", handler_result)
-            self._consumer({
+        if method not in self._dispatcher:
+            error_response = {
                 'jsonrpc': JSONRPC_VERSION,
                 'id': msg_id,
-                'result': handler_result
-            })
+                'error': {
+                    'code': -32601,
+                    'message': 'Method not found'
+                }
+            }
+            self._consumer(error_response)
+            return
+            
+        handler = self._dispatcher[method]
+        future = self._executor.submit(self._request_callback(msg_id), handler, params)
 
     def _request_callback(self, request_id):
         """Construct a request callback for the given request ID."""
-        def callback(future):
-            # Remove the future from the client requests map
-            self._client_request_futures.pop(request_id, None)
-
-            if future.cancelled():
-                future.set_exception(JsonRpcRequestCancelled())
-
-            message = {
-                'jsonrpc': JSONRPC_VERSION,
-                'id': request_id,
-            }
-
+        def callback(handler, params):
             try:
-                message['result'] = future.result()
+                if params is not None:
+                    result = handler(params)
+                else:
+                    result = handler()
+                    
+                # If result is callable, call it to get the actual result
+                if callable(result):
+                    result = result()
+                    
+                response = {
+                    'jsonrpc': JSONRPC_VERSION,
+                    'id': request_id,
+                    'result': result
+                }
+                self._consumer(response)
             except JsonRpcException as e:
-                log.exception("Failed to handle request %s", request_id)
-                message['error'] = e.to_dict()
-            except Exception:  # pylint: disable=broad-except
-                log.exception("Failed to handle request %s", request_id)
-                message['error'] = JsonRpcInternalError.of(sys.exc_info()).to_dict()
-
-            self._consumer(message)
-
+                error_response = {
+                    'jsonrpc': JSONRPC_VERSION,
+                    'id': request_id,
+                    'error': {
+                        'code': e.code,
+                        'message': e.message
+                    }
+                }
+                if hasattr(e, 'data'):
+                    error_response['error']['data'] = e.data
+                self._consumer(error_response)
+            except Exception as e:
+                log.exception("Error handling request %s", request_id)
+                error_response = {
+                    'jsonrpc': JSONRPC_VERSION,
+                    'id': request_id,
+                    'error': {
+                        'code': -32603,
+                        'message': 'Internal error'
+                    }
+                }
+                self._consumer(error_response)
         return callback
 
     def _handle_response(self, msg_id, result=None, error=None):
         """Handle a response from the client."""
-        request_future = self._server_request_futures.pop(msg_id, None)
-
-        if not request_future:
-            log.warn("Received response to unknown message id %s", msg_id)
-            return
-
-        if error is not None:
-            log.debug("Received error response to message %s: %s", msg_id, error)
-            request_future.set_exception(JsonRpcException.from_dict(error))
-
-        log.debug("Received result for message %s: %s", msg_id, result)
-        request_future.set_result(result)
+        future = self._pending_requests.pop(msg_id, None)
+        if future and not future.done():
+            if error:
+                exception = JsonRpcException(
+                    message=error.get('message', 'Unknown error'),
+                    code=error.get('code', -32603)
+                )
+                if 'data' in error:
+                    exception.data = error['data']
+                future.set_exception(exception)
+            else:
+                future.set_result(result)
