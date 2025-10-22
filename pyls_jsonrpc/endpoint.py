@@ -97,34 +97,32 @@ class Endpoint(object):
         Args:
             message (dict): The JSON RPC message sent by the client
         """
-        if 'jsonrpc' not in message or message['jsonrpc'] != JSONRPC_VERSION:
-            log.warn("Unknown message type %s", message)
-            return
-
-        if 'id' not in message:
-            log.debug("Handling notification from client %s", message)
-            self._handle_notification(message['method'], message.get('params'))
-        elif 'method' not in message:
-            log.debug("Handling response from client %s", message)
-            self._handle_response(message['id'], message.get('result'), message.get('error'))
-        else:
-            try:
-                log.debug("Handling request from client %s", message)
-                self._handle_request(message['id'], message['method'], message.get('params'))
-            except JsonRpcException as e:
-                log.exception("Failed to handle request %s", message['id'])
-                self._consumer({
-                    'jsonrpc': JSONRPC_VERSION,
-                    'id': message['id'],
-                    'error': e.to_dict()
-                })
-            except Exception:  # pylint: disable=broad-except
-                log.exception("Failed to handle request %s", message['id'])
-                self._consumer({
-                    'jsonrpc': JSONRPC_VERSION,
-                    'id': message['id'],
-                    'error': JsonRpcInternalError.of(sys.exc_info()).to_dict()
-                })
+        try:
+            # Extract common fields
+            msg_id = message.get('id')
+            method = message.get('method')
+            params = message.get('params')
+        
+            # Determine message type and handle accordingly
+            if method is not None:
+                # This is either a notification or request
+                if msg_id is None:
+                    # Notification (has method but no id)
+                    self._handle_notification(method, params)
+                else:
+                    # Request (has both method and id)
+                    self._handle_request(msg_id, method, params)
+            elif msg_id is not None:
+                # This is a response (has id but no method)
+                result = message.get('result')
+                error = message.get('error')
+                self._handle_response(msg_id, result, error)
+            else:
+                # Invalid message - no method and no id
+                log.warn("Received invalid JSON RPC message: %s", message)
+            
+        except Exception:  # pylint: disable=broad-except
+            log.exception("Failed to consume message: %s", message)
 
     def _handle_notification(self, method, params):
         """Handle a notification from the client."""
